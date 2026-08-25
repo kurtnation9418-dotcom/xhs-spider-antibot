@@ -68,7 +68,7 @@ if (originalQuery) {
 }
 
 Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
-Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+Object.defineProperty(navigator, 'platform', { get: () => '__PLATFORM__' });
 Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
 """
 
@@ -127,6 +127,7 @@ class BaseBrowserThread(QThread):
         super().__init__()
         self._stop_requested = False
         self._current_user_agent = ""
+        self._anti_bot_script = ANTI_BOT_SCRIPT.replace("__PLATFORM__", "Win32")
         self.action_delay_ms_min = 2_000
         self.action_delay_ms_max = 8_000
         self.keyword_cooldown_ms_min = 15_000
@@ -145,6 +146,16 @@ class BaseBrowserThread(QThread):
         self._current_user_agent = random.choice(USER_AGENTS)
         return self._current_user_agent
 
+    def _platform_for_user_agent(self, user_agent: str) -> str:
+        if "Mac OS X" in user_agent:
+            return "MacIntel"
+        if "Linux" in user_agent:
+            return "Linux x86_64"
+        return "Win32"
+
+    def _build_anti_bot_script(self, user_agent: str) -> str:
+        return ANTI_BOT_SCRIPT.replace("__PLATFORM__", self._platform_for_user_agent(user_agent))
+
     def _get_random_delay(self) -> int:
         return random.randint(self.action_delay_ms_min, self.action_delay_ms_max)
 
@@ -155,6 +166,7 @@ class BaseBrowserThread(QThread):
         playwright = await async_playwright().start()
         self._playwright = playwright
         user_agent = self._get_random_user_agent()
+        self._anti_bot_script = self._build_anti_bot_script(user_agent)
         context = await playwright.chromium.launch_persistent_context(
             user_data_dir=str(BROWSER_PROFILE_DIR),
             headless=False,
@@ -172,13 +184,13 @@ class BaseBrowserThread(QThread):
                 "--start-maximized",
             ],
         )
-        await context.add_init_script(ANTI_BOT_SCRIPT)
+        await context.add_init_script(self._anti_bot_script)
         context.set_default_timeout(30_000)
         return context
 
     async def _open_prepared_page(self, context: BrowserContext) -> Page:
         page = context.pages[0] if context.pages else await context.new_page()
-        await page.add_init_script(ANTI_BOT_SCRIPT)
+        await page.add_init_script(self._anti_bot_script)
         await page.set_extra_http_headers(
             {
                 "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -378,7 +390,7 @@ class XHSSpiderThread(BaseBrowserThread):
     async def _scrape_note_detail(self, context: BrowserContext, keyword: str, note_url: str) -> dict | None:
         page = await context.new_page()
         try:
-            await page.add_init_script(ANTI_BOT_SCRIPT)
+            await page.add_init_script(self._anti_bot_script)
             await page.goto(note_url, wait_until="domcontentloaded")
             with contextlib.suppress(PlaywrightTimeoutError):
                 await page.wait_for_load_state("networkidle", timeout=15_000)
@@ -461,7 +473,7 @@ class XHSSpiderThread(BaseBrowserThread):
             async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
                 response = await client.get(cover_url, headers=headers)
                 response.raise_for_status()
-            target_path.write_bytes(response.content)
+                target_path.write_bytes(response.content)
             return str(target_path)
         except (httpx.HTTPError, OSError) as exc:
             self._log(f"封面下载失败：{note_id} ({exc})")
