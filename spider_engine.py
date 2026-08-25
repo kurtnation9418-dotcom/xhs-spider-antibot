@@ -461,7 +461,7 @@ class XHSSpiderThread(BaseBrowserThread):
         if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
             suffix = ".jpg"
         target_path = COVER_DIR / f"{note_id}{suffix}"
-        headers = {"User-Agent": self._current_user_agent or self._get_random_user_agent()}
+        headers = {"User-Agent": self._current_user_agent or USER_AGENTS[0]}
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
                 response = await client.get(cover_url, headers=headers)
