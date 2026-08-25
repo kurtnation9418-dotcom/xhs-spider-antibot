@@ -127,7 +127,8 @@ class BaseBrowserThread(QThread):
         super().__init__()
         self._stop_requested = False
         self._current_user_agent = ""
-        self._anti_bot_script = ANTI_BOT_SCRIPT.replace("__PLATFORM__", "Win32")
+        self._anti_bot_script = ""
+        self._playwright = None
         self.action_delay_ms_min = 2_000
         self.action_delay_ms_max = 8_000
         self.keyword_cooldown_ms_min = 15_000
@@ -167,30 +168,34 @@ class BaseBrowserThread(QThread):
         self._playwright = playwright
         user_agent = self._get_random_user_agent()
         self._anti_bot_script = self._build_anti_bot_script(user_agent)
-        context = await playwright.chromium.launch_persistent_context(
-            user_data_dir=str(BROWSER_PROFILE_DIR),
-            headless=False,
-            accept_downloads=True,
-            user_agent=user_agent,
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            viewport={"width": 1440, "height": 900},
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--disable-dev-shm-usage",
-                "--disable-web-security",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--start-maximized",
-            ],
-        )
+        try:
+            context = await playwright.chromium.launch_persistent_context(
+                user_data_dir=str(BROWSER_PROFILE_DIR),
+                headless=False,
+                accept_downloads=True,
+                user_agent=user_agent,
+                locale="zh-CN",
+                timezone_id="Asia/Shanghai",
+                viewport={"width": 1440, "height": 900},
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-dev-shm-usage",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--start-maximized",
+                ],
+            )
+        except Exception:
+            await playwright.stop()
+            self._playwright = None
+            raise
         await context.add_init_script(self._anti_bot_script)
         context.set_default_timeout(30_000)
         return context
 
     async def _open_prepared_page(self, context: BrowserContext) -> Page:
         page = context.pages[0] if context.pages else await context.new_page()
-        await page.add_init_script(self._anti_bot_script)
+        await page.add_init_script(self._anti_bot_script or self._build_anti_bot_script(self._current_user_agent or USER_AGENTS[0]))
         await page.set_extra_http_headers(
             {
                 "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -208,9 +213,10 @@ class BaseBrowserThread(QThread):
             if context:
                 await context.close()
         with contextlib.suppress(Exception):
-            playwright = getattr(self, "_playwright", None)
+            playwright = self._playwright
             if playwright:
                 await playwright.stop()
+                self._playwright = None
 
 
 class LoginBrowserThread(BaseBrowserThread):
@@ -390,7 +396,7 @@ class XHSSpiderThread(BaseBrowserThread):
     async def _scrape_note_detail(self, context: BrowserContext, keyword: str, note_url: str) -> dict | None:
         page = await context.new_page()
         try:
-            await page.add_init_script(self._anti_bot_script)
+            await page.add_init_script(self._anti_bot_script or self._build_anti_bot_script(self._current_user_agent or USER_AGENTS[0]))
             await page.goto(note_url, wait_until="domcontentloaded")
             with contextlib.suppress(PlaywrightTimeoutError):
                 await page.wait_for_load_state("networkidle", timeout=15_000)
