@@ -128,7 +128,6 @@ class BaseBrowserThread(QThread):
         self._stop_requested = False
         self._current_user_agent = ""
         self._anti_bot_script = ""
-        self._playwright = None
         self.action_delay_ms_min = 2_000
         self.action_delay_ms_max = 8_000
         self.keyword_cooldown_ms_min = 15_000
@@ -163,39 +162,31 @@ class BaseBrowserThread(QThread):
     def _get_random_cooldown(self) -> int:
         return random.randint(self.keyword_cooldown_ms_min, self.keyword_cooldown_ms_max)
 
-    async def _launch_context(self) -> BrowserContext:
-        playwright = await async_playwright().start()
-        self._playwright = playwright
+    async def _launch_context(self, playwright) -> BrowserContext:
         user_agent = self._get_random_user_agent()
         self._anti_bot_script = self._build_anti_bot_script(user_agent)
-        try:
-            context = await playwright.chromium.launch_persistent_context(
-                user_data_dir=str(BROWSER_PROFILE_DIR),
-                headless=False,
-                accept_downloads=True,
-                user_agent=user_agent,
-                locale="zh-CN",
-                timezone_id="Asia/Shanghai",
-                viewport={"width": 1440, "height": 900},
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-dev-shm-usage",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--start-maximized",
-                ],
-            )
-        except Exception:
-            await playwright.stop()
-            self._playwright = None
-            raise
+        context = await playwright.chromium.launch_persistent_context(
+            user_data_dir=str(BROWSER_PROFILE_DIR),
+            headless=False,
+            accept_downloads=True,
+            user_agent=user_agent,
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            viewport={"width": 1440, "height": 900},
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--start-maximized",
+            ],
+        )
         await context.add_init_script(self._anti_bot_script)
         context.set_default_timeout(30_000)
         return context
 
     async def _open_prepared_page(self, context: BrowserContext) -> Page:
         page = context.pages[0] if context.pages else await context.new_page()
-        await page.add_init_script(self._anti_bot_script or self._build_anti_bot_script(self._current_user_agent or USER_AGENTS[0]))
         await page.set_extra_http_headers(
             {
                 "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -212,11 +203,6 @@ class BaseBrowserThread(QThread):
         with contextlib.suppress(Exception):
             if context:
                 await context.close()
-        with contextlib.suppress(Exception):
-            playwright = self._playwright
-            if playwright:
-                await playwright.stop()
-                self._playwright = None
 
 
 class LoginBrowserThread(BaseBrowserThread):
@@ -234,19 +220,20 @@ class LoginBrowserThread(BaseBrowserThread):
 
     async def _run_async(self) -> None:
         context: BrowserContext | None = None
-        try:
-            context = await self._launch_context()
-            page = await self._open_prepared_page(context)
-            self._status("登录浏览器已启动")
-            self._log(f"当前随机 User-Agent: {self._current_user_agent}")
-            await page.goto(self.start_url, wait_until="domcontentloaded")
-            await page.wait_for_timeout(self._get_random_delay())
-            self._log("请在打开的真实浏览器窗口中手动完成小红书登录，关闭窗口后会自动保存登录态。")
-            while not self._stop_requested and context.pages:
-                await asyncio.sleep(1)
-            self.completed.emit("登录浏览器已关闭，浏览器数据已保存。")
-        finally:
-            await self._shutdown_context(context)
+        async with async_playwright() as playwright:
+            try:
+                context = await self._launch_context(playwright)
+                page = await self._open_prepared_page(context)
+                self._status("登录浏览器已启动")
+                self._log(f"当前随机 User-Agent: {self._current_user_agent}")
+                await page.goto(self.start_url, wait_until="domcontentloaded")
+                await page.wait_for_timeout(self._get_random_delay())
+                self._log("请在打开的真实浏览器窗口中手动完成小红书登录，关闭窗口后会自动保存登录态。")
+                while not self._stop_requested and context.pages:
+                    await asyncio.sleep(1)
+                self.completed.emit("登录浏览器已关闭，浏览器数据已保存。")
+            finally:
+                await self._shutdown_context(context)
 
 
 class XHSSpiderThread(BaseBrowserThread):
@@ -280,43 +267,44 @@ class XHSSpiderThread(BaseBrowserThread):
 
         context: BrowserContext | None = None
         total_saved = 0
-        try:
-            self._status("正在启动反爬虫浏览器上下文")
-            context = await self._launch_context()
-            page = await self._open_prepared_page(context)
-            self._log(f"当前随机 User-Agent: {self._current_user_agent}")
-            await self._ensure_search_ready(page)
-            for index, keyword in enumerate(self.keywords, start=1):
-                if self._stop_requested:
-                    break
-                self._status(f"正在采集关键词：{keyword}")
-                note_links = await self._search_keyword(page, keyword)
-                if not note_links:
-                    self._log(f"关键词“{keyword}”未获取到结果。")
-                for note_link in note_links[: self.max_notes_per_keyword]:
+        async with async_playwright() as playwright:
+            try:
+                self._status("正在启动反爬虫浏览器上下文")
+                context = await self._launch_context(playwright)
+                page = await self._open_prepared_page(context)
+                self._log(f"当前随机 User-Agent: {self._current_user_agent}")
+                await self._ensure_search_ready(page)
+                for index, keyword in enumerate(self.keywords, start=1):
                     if self._stop_requested:
                         break
-                    note_data = await self._scrape_note_detail(context, keyword, note_link)
-                    if not note_data:
-                        continue
-                    self.db_manager.save_note(note_data)
-                    total_saved += 1
-                    self.note_saved.emit(note_data)
-                    self._log(f"已保存笔记：{note_data.get('title') or note_data['note_id']}")
-                if index < len(self.keywords) and not self._stop_requested:
-                    cooldown_ms = self._get_random_cooldown()
-                    self._log(f"关键词“{keyword}”采集完成，随机冷却 {cooldown_ms / 1000:.1f} 秒。")
-                    await page.wait_for_timeout(cooldown_ms)
+                    self._status(f"正在采集关键词：{keyword}")
+                    note_links = await self._search_keyword(page, keyword)
+                    if not note_links:
+                        self._log(f"关键词“{keyword}”未获取到结果。")
+                    for note_link in note_links[: self.max_notes_per_keyword]:
+                        if self._stop_requested:
+                            break
+                        note_data = await self._scrape_note_detail(context, keyword, note_link)
+                        if not note_data:
+                            continue
+                        self.db_manager.save_note(note_data)
+                        total_saved += 1
+                        self.note_saved.emit(note_data)
+                        self._log(f"已保存笔记：{note_data.get('title') or note_data['note_id']}")
+                    if index < len(self.keywords) and not self._stop_requested:
+                        cooldown_ms = self._get_random_cooldown()
+                        self._log(f"关键词“{keyword}”采集完成，随机冷却 {cooldown_ms / 1000:.1f} 秒。")
+                        await page.wait_for_timeout(cooldown_ms)
 
-            self.completed.emit(
-                {
-                    "keywords": len(self.keywords),
-                    "saved_notes": total_saved,
-                    "stopped": self._stop_requested,
-                }
-            )
-        finally:
-            await self._shutdown_context(context)
+                self.completed.emit(
+                    {
+                        "keywords": len(self.keywords),
+                        "saved_notes": total_saved,
+                        "stopped": self._stop_requested,
+                    }
+                )
+            finally:
+                await self._shutdown_context(context)
 
     async def _ensure_search_ready(self, page: Page) -> None:
         await page.goto("https://www.xiaohongshu.com/explore", wait_until="domcontentloaded")
@@ -396,7 +384,6 @@ class XHSSpiderThread(BaseBrowserThread):
     async def _scrape_note_detail(self, context: BrowserContext, keyword: str, note_url: str) -> dict | None:
         page = await context.new_page()
         try:
-            await page.add_init_script(self._anti_bot_script or self._build_anti_bot_script(self._current_user_agent or USER_AGENTS[0]))
             await page.goto(note_url, wait_until="domcontentloaded")
             with contextlib.suppress(PlaywrightTimeoutError):
                 await page.wait_for_load_state("networkidle", timeout=15_000)
