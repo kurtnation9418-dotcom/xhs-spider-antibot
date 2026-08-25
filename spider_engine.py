@@ -127,6 +127,10 @@ class BaseBrowserThread(QThread):
         super().__init__()
         self._stop_requested = False
         self._current_user_agent = ""
+        self.action_delay_ms_min = 2_000
+        self.action_delay_ms_max = 8_000
+        self.keyword_cooldown_ms_min = 15_000
+        self.keyword_cooldown_ms_max = 45_000
 
     def stop(self) -> None:
         self._stop_requested = True
@@ -203,10 +207,6 @@ class LoginBrowserThread(BaseBrowserThread):
     def __init__(self, start_url: str = "https://www.xiaohongshu.com/explore") -> None:
         super().__init__()
         self.start_url = start_url
-        self.action_delay_ms_min = 2_000
-        self.action_delay_ms_max = 8_000
-        self.keyword_cooldown_ms_min = 15_000
-        self.keyword_cooldown_ms_max = 45_000
 
     def run(self) -> None:
         try:
@@ -235,15 +235,19 @@ class XHSSpiderThread(BaseBrowserThread):
     note_saved = Signal(dict)
     completed = Signal(dict)
 
-    def __init__(self, keywords: Iterable[str], max_notes_per_keyword: int = 10, action_delay_ms: int = 3_000) -> None:
+    def __init__(
+        self,
+        keywords: Iterable[str],
+        max_notes_per_keyword: int = 10,
+        action_delay_ms_min: int = 2_000,
+        action_delay_ms_max: int = 8_000,
+    ) -> None:
         super().__init__()
         self.keywords = split_keywords(keywords)
         self.max_notes_per_keyword = max(1, int(max_notes_per_keyword))
         self.db_manager = DBManager()
-        self.action_delay_ms_min = 2_000
-        self.action_delay_ms_max = max(8_000, int(action_delay_ms))
-        self.keyword_cooldown_ms_min = 15_000
-        self.keyword_cooldown_ms_max = 45_000
+        self.action_delay_ms_min = max(500, int(action_delay_ms_min))
+        self.action_delay_ms_max = max(self.action_delay_ms_min, int(action_delay_ms_max))
 
     def run(self) -> None:
         try:
@@ -448,8 +452,10 @@ class XHSSpiderThread(BaseBrowserThread):
         if not cover_url:
             return ""
         parsed = urlparse(cover_url)
-        suffix = Path(parsed.path).suffix or ".jpg"
-        target_path = COVER_DIR / f"{note_id}{suffix[:8]}"
+        suffix = Path(parsed.path).suffix.lower()
+        if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+            suffix = ".jpg"
+        target_path = COVER_DIR / f"{note_id}{suffix}"
         headers = {"User-Agent": self._current_user_agent or self._get_random_user_agent()}
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
