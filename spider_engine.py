@@ -421,7 +421,7 @@ class XHSSpiderThread(BaseBrowserThread):
             note_id = note_id_from_url(note_url)
             if not note_id:
                 return None
-            local_cover_path = await self._download_cover(note.get("cover_url", ""), note_id)
+            local_cover_path = await self._download_cover(note.get("cover_url", ""), note_id, self._current_user_agent)
             metrics = note.get("metrics", [])
             return {
                 "note_id": note_id,
@@ -453,7 +453,7 @@ class XHSSpiderThread(BaseBrowserThread):
                 return text_to_int(line)
         return 0
 
-    async def _download_cover(self, cover_url: str, note_id: str) -> str:
+    async def _download_cover(self, cover_url: str, note_id: str, user_agent: str) -> str:
         if not cover_url:
             return ""
         parsed = urlparse(cover_url)
@@ -461,7 +461,7 @@ class XHSSpiderThread(BaseBrowserThread):
         if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
             suffix = ".jpg"
         target_path = COVER_DIR / f"{note_id}{suffix}"
-        headers = {"User-Agent": self._current_user_agent or USER_AGENTS[0]}
+        headers = {"User-Agent": user_agent or USER_AGENTS[0]}
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
                 response = await client.get(cover_url, headers=headers)
