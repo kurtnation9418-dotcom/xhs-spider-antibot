@@ -193,7 +193,6 @@ class BaseBrowserThread(QThread):
                 "Upgrade-Insecure-Requests": "1",
             }
         )
-        page.set_default_timeout(30_000)
         return page
 
     async def _shutdown_context(self, context: BrowserContext | None) -> None:
@@ -461,6 +460,8 @@ class XHSSpiderThread(BaseBrowserThread):
         if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
             suffix = ".jpg"
         target_path = COVER_DIR / f"{note_id}{suffix}"
+        if not user_agent:
+            self._log("未检测到当前浏览器 User-Agent，封面下载将回退到默认 UA。")
         headers = {"User-Agent": user_agent or USER_AGENTS[0]}
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
