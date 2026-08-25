@@ -182,7 +182,6 @@ class BaseBrowserThread(QThread):
             ],
         )
         await context.add_init_script(self._anti_bot_script)
-        context.set_default_timeout(30_000)
         return context
 
     async def _open_prepared_page(self, context: BrowserContext) -> Page:
