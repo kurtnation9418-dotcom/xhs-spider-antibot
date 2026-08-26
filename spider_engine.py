@@ -1,297 +1,473 @@
-"""Playwright crawler threads for the desktop application - ANTI-BOT OPTIMIZED VERSION
-
-本文件包含完整的反爬虫优化：
-✅ Headless 隐藏（非 Headless 模式启动）
-✅ 指纹伪装（隐藏 navigator.webdriver）  
-✅ User-Agent 随机轮换
-✅ 随机延迟（避免固定频率）
-✅ 真实浏览器数据保留（保存登录态）
-"""
+"""Playwright spider engine with anti-bot hardening."""
 
 from __future__ import annotations
 
 import asyncio
-import os
+import contextlib
 import random
 import re
-import sys
-from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from typing import Iterable
+from urllib.parse import parse_qs, urlparse
 
 import httpx
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import BrowserContext, Error as PlaywrightError
+from playwright.async_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 from PySide6.QtCore import QThread, Signal
 
-from db_manager import COVER_DIR, DBManager, SESSION_PATH, BROWSER_PROFILE_DIR, prepare_app_directories
+from db_manager import BROWSER_PROFILE_DIR, COVER_DIR, DBManager, SESSION_PATH, prepare_app_directories
 
 
-SEARCH_API_MARKER = "/api/sns/web/v1/search/notes"
+prepare_app_directories()
 
-# ✅ NEW: User-Agent 池（随机轮换以避免被识别）
+
 USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Edg/127.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
 ]
 
-# ✅ NEW: 反爬虫隐藏脚本（注入到浏览器以隐藏自动化特征）
 ANTI_BOT_SCRIPT = """
-(() => {
-    // 1. 隐藏 webdriver 特征（最重要）
-    Object.defineProperty(navigator, 'webdriver', {
-        get: () => undefined
-    });
-    
-    // 2. 移除原型链上的 webdriver
-    if (navigator.constructor.prototype.hasOwnProperty('webdriver')) {
-        delete navigator.constructor.prototype.webdriver;
-    }
-    
-    // 3. 伪装 plugins
-    Object.defineProperty(navigator, 'plugins', {
-        get: () => [1, 2, 3, 4, 5]
-    });
-    
-    // 4. 伪装 languages
-    Object.defineProperty(navigator, 'languages', {
-        get: () => ['zh-CN', 'zh', 'en']
-    });
-    
-    // 5. 伪装 platform
-    Object.defineProperty(navigator, 'platform', {
-        get: () => 'Win32'
-    });
-    
-    // 6. 伪装 chrome 对象（小红书会检查这个）
-    window.chrome = {
-        runtime: {
-            connect: () => ({}),
-            getManifest: () => ({}),
-            onConnect: {},
-            onMessage: {},
-            id: 'mock-chrome-id'
-        }
-    };
-    
-    // 7. 隐藏 headless 特征
-    window.headless = false;
-    
-    // 8. 伪装权限 API
-    const originalQuery = window.navigator.permissions.query;
-    window.navigator.permissions.query = (parameters) => (
-        parameters.name === 'notifications' ?
-            Promise.resolve({state: Notification.permission}) :
-            originalQuery(parameters)
-    );
-})();
+Object.defineProperty(navigator, 'webdriver', {
+  get: () => undefined,
+});
+
+Object.defineProperty(navigator, 'plugins', {
+  get: () => [
+    { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
+    { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
+    { name: 'Native Client', filename: 'internal-nacl-plugin' },
+  ],
+});
+
+Object.defineProperty(navigator, 'languages', {
+  get: () => ['zh-CN', 'zh', 'en-US', 'en'],
+});
+
+window.chrome = window.chrome || {
+  runtime: {},
+  app: {
+    isInstalled: false,
+    InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+    RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+  },
+};
+
+const originalQuery = window.navigator.permissions && window.navigator.permissions.query;
+if (originalQuery) {
+  window.navigator.permissions.query = (parameters) => (
+    parameters && parameters.name === 'notifications'
+      ? Promise.resolve({ state: Notification.permission })
+      : originalQuery(parameters)
+  );
+}
+
+Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+Object.defineProperty(navigator, 'platform', { get: () => '__PLATFORM__' });
+Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
 """
 
-RISK_TEXT_MARKERS = (
-    "账号违规预警", "疑似使用三方工具", "异常访问", "访问过于频繁",
-    "操作频繁", "安全验证", "请完成验证", "验证码",
+SEARCH_INPUT_SELECTORS = (
+    'input[placeholder*="搜索"]',
+    'input[placeholder*="search"]',
+    'input[type="search"]',
+    'input.search-input',
+)
+
+NOTE_LINK_SELECTORS = (
+    'a[href*="/explore/"]',
+    'a[href*="/discovery/item/"]',
 )
 
 
-def format_chinese_error(error: Exception) -> str:
-    """格式化中文错误信息"""
-    message = str(error)
-    lower = message.lower()
-    if "execution context was destroyed" in lower:
-        return "⚠️ 页面正在刷新，执行上下文已重建。"
-    if "target closed" in lower or "browser has been closed" in lower:
-        return "⚠️ 浏览器窗口已关闭，任务停止。"
-    if "timeout" in lower:
-        return f"⚠️ 等待网页超时：{message}"
-    if "executable doesn't exist" in lower:
-        return "❌ 未找到 Playwright Chromium。请先执行：playwright install chromium"
-    return f"⚠️ {type(error).__name__}: {message}"
+def split_keywords(raw: str | Iterable[str]) -> list[str]:
+    if isinstance(raw, str):
+        parts = re.split(r"[\n,，;；]+", raw)
+    else:
+        parts = list(raw)
+    return [str(part).strip() for part in parts if str(part).strip()]
 
 
-class XHSSpiderThread(QThread):
-    log_signal = Signal(str)
-    notes_signal = Signal(list)
-    finished_signal = Signal(int)
+def note_id_from_url(url: str) -> str:
+    parsed = urlparse(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    return parts[-1] if parts else ""
+
+
+def xsec_token_from_url(url: str) -> str:
+    return parse_qs(urlparse(url).query).get("xsec_token", [""])[0]
+
+
+def text_to_int(text: str) -> int:
+    value = str(text or "").strip().replace(",", "")
+    if not value:
+        return 0
+    match = re.search(r"(\d+(?:\.\d+)?)", value)
+    if not match:
+        return 0
+    number = float(match.group(1))
+    if "亿" in value:
+        number *= 100_000_000
+    elif "万" in value:
+        number *= 10_000
+    return int(number)
+
+
+class BaseBrowserThread(QThread):
+    log_message = Signal(str)
+    status_message = Signal(str)
+    error_message = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stop_requested = False
+        self._current_user_agent = ""
+        self._anti_bot_script = ""
+        self.action_delay_ms_min = 2_000
+        self.action_delay_ms_max = 8_000
+        self.keyword_cooldown_ms_min = 15_000
+        self.keyword_cooldown_ms_max = 45_000
+
+    def stop(self) -> None:
+        self._stop_requested = True
+
+    def _log(self, message: str) -> None:
+        self.log_message.emit(message)
+
+    def _status(self, message: str) -> None:
+        self.status_message.emit(message)
+
+    def _get_random_user_agent(self) -> str:
+        self._current_user_agent = random.choice(USER_AGENTS)
+        return self._current_user_agent
+
+    def _platform_for_user_agent(self, user_agent: str) -> str:
+        if "Mac OS X" in user_agent:
+            return "MacIntel"
+        if "Linux" in user_agent:
+            return "Linux x86_64"
+        return "Win32"
+
+    def _build_anti_bot_script(self, user_agent: str) -> str:
+        return ANTI_BOT_SCRIPT.replace("__PLATFORM__", self._platform_for_user_agent(user_agent))
+
+    def _get_random_delay(self) -> int:
+        return random.randint(self.action_delay_ms_min, self.action_delay_ms_max)
+
+    def _get_random_cooldown(self) -> int:
+        return random.randint(self.keyword_cooldown_ms_min, self.keyword_cooldown_ms_max)
+
+    async def _launch_context(self, playwright) -> BrowserContext:
+        user_agent = self._get_random_user_agent()
+        self._anti_bot_script = self._build_anti_bot_script(user_agent)
+        context = await playwright.chromium.launch_persistent_context(
+            user_data_dir=str(BROWSER_PROFILE_DIR),
+            headless=False,
+            accept_downloads=True,
+            user_agent=user_agent,
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            viewport={"width": 1440, "height": 900},
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--start-maximized",
+            ],
+        )
+        await context.add_init_script(self._anti_bot_script)
+        return context
+
+    async def _open_prepared_page(self, context: BrowserContext) -> Page:
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.set_extra_http_headers(
+            {
+                "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+                "Upgrade-Insecure-Requests": "1",
+            }
+        )
+        return page
+
+    async def _shutdown_context(self, context: BrowserContext | None) -> None:
+        with contextlib.suppress(Exception):
+            if context:
+                await context.storage_state(path=str(SESSION_PATH))
+        with contextlib.suppress(Exception):
+            if context:
+                await context.close()
+
+
+class LoginBrowserThread(BaseBrowserThread):
+    completed = Signal(str)
+
+    def __init__(self, start_url: str = "https://www.xiaohongshu.com/explore") -> None:
+        super().__init__()
+        self.start_url = start_url
+
+    def run(self) -> None:
+        try:
+            asyncio.run(self._run_async())
+        except Exception as exc:  # pragma: no cover - thread boundary
+            self.error_message.emit(str(exc))
+
+    async def _run_async(self) -> None:
+        context: BrowserContext | None = None
+        async with async_playwright() as playwright:
+            try:
+                context = await self._launch_context(playwright)
+                page = await self._open_prepared_page(context)
+                self._status("登录浏览器已启动")
+                self._log(f"当前随机 User-Agent: {self._current_user_agent}")
+                await page.goto(self.start_url, wait_until="domcontentloaded")
+                await page.wait_for_timeout(self._get_random_delay())
+                self._log("请在打开的真实浏览器窗口中手动完成小红书登录，关闭窗口后会自动保存登录态。")
+                while not self._stop_requested and context.pages:
+                    await asyncio.sleep(1)
+                self.completed.emit("登录浏览器已关闭，浏览器数据已保存。")
+            finally:
+                await self._shutdown_context(context)
+
+
+class XHSSpiderThread(BaseBrowserThread):
+    note_saved = Signal(dict)
+    completed = Signal(dict)
 
     def __init__(
         self,
-        keyword: str = "",
-        action_delay_ms: int = 5_000,
-        keyword_cooldown_seconds: int = 30,
-        max_notes: int = 500,
-    ):
+        keywords: Iterable[str],
+        max_notes_per_keyword: int = 10,
+        action_delay_ms_min: int = 2_000,
+        action_delay_ms_max: int = 8_000,
+    ) -> None:
         super().__init__()
-        self.keyword = keyword.strip()
-        # ✅ NEW: 改为随机延迟范围
-        self.action_delay_ms_min = 2_000
-        self.action_delay_ms_max = 8_000
-        self.keyword_cooldown_seconds_min = 15
-        self.keyword_cooldown_seconds_max = 45
-        self.max_notes = max(1, int(max_notes))
-        self.db = DBManager()
-        self._current_notes_count = 0
-        self._stop_event = asyncio.Event()
+        self.keywords = split_keywords(keywords)
+        self.max_notes_per_keyword = max(1, int(max_notes_per_keyword))
+        self.db_manager = DBManager()
+        self.action_delay_ms_min = max(500, int(action_delay_ms_min))
+        self.action_delay_ms_max = max(self.action_delay_ms_min, int(action_delay_ms_max))
 
-    def _get_random_user_agent(self) -> str:
-        """✅ NEW: 随机 User-Agent"""
-        return random.choice(USER_AGENTS)
-    
-    def _get_random_delay(self) -> int:
-        """✅ NEW: 随机延迟（毫秒）"""
-        return random.randint(self.action_delay_ms_min, self.action_delay_ms_max)
-    
-    def _get_random_cooldown(self) -> int:
-        """✅ NEW: 随机冷却时间（秒）"""
-        return random.randint(self.keyword_cooldown_seconds_min, self.keyword_cooldown_seconds_max)
+    def run(self) -> None:
+        try:
+            asyncio.run(self.start_scraping())
+        except Exception as exc:  # pragma: no cover - thread boundary
+            self.error_message.emit(str(exc))
 
-    def run(self):
-        """Run the spider thread."""
-        if not self.keyword:
-            self.log_signal.emit("❌ 请输入搜索关键词！")
-            self.finished_signal.emit(0)
+    async def start_scraping(self) -> None:
+        if not self.keywords:
+            self.error_message.emit("请至少输入一个关键词。")
             return
-        
-        try:
-            notes = asyncio.run(self.start_scraping())
-            self.finished_signal.emit(len(notes))
-        except Exception as error:
-            self.log_signal.emit(format_chinese_error(error))
-            self.finished_signal.emit(0)
 
-    async def start_scraping(self) -> list:
-        """Start the web scraping task with anti-bot optimization."""
-        self.log_signal.emit(f"🚀 开始采集 '{self.keyword}'...")
-        self.log_signal.emit("🛡️ 已启用反爬虫模式：非Headless + 指纹伪装 + 随机延迟 + 真实浏览器数据")
-        
-        collected_notes = []
-        
-        try:
-            async with async_playwright() as playwright:
-                # ✅ NEW: 使用真实浏览器数据启动（保留登录态）+ 反爬虫隐藏
-                browser = await playwright.chromium.launch_persistent_context(
-                    user_data_dir=str(BROWSER_PROFILE_DIR),  # ✅ 真实浏览器数据文件夹
-                    headless=False,  # ✅ 必须！非 Headless 模式
-                    args=[
-                        '--disable-blink-features=AutomationControlled',  # ✅ 隐藏自动化特征
-                        '--disable-dev-shm-usage',
-                        '--start-maximized',
-                        '--disable-background-networking',
-                        '--disable-background-timer-throttling',
-                        '--disable-breakpad',
-                        '--disable-client-side-phishing-detection',
-                        '--disable-default-apps',
-                        '--disable-hang-monitor',
-                        '--disable-popup-blocking',
-                        '--disable-prompt-on-repost',
-                        '--disable-sync',
-                        '--metrics-recording-only',
-                        '--mute-audio',
-                        '--no-first-run',
-                    ],
+        context: BrowserContext | None = None
+        total_saved = 0
+        async with async_playwright() as playwright:
+            try:
+                self._status("正在启动反爬虫浏览器上下文")
+                context = await self._launch_context(playwright)
+                page = await self._open_prepared_page(context)
+                self._log(f"当前随机 User-Agent: {self._current_user_agent}")
+                await self._ensure_search_ready(page)
+                for index, keyword in enumerate(self.keywords, start=1):
+                    if self._stop_requested:
+                        break
+                    self._status(f"正在采集关键词：{keyword}")
+                    note_links = await self._search_keyword(page, keyword)
+                    if not note_links:
+                        self._log(f"关键词“{keyword}”未获取到结果。")
+                    for note_link in note_links[: self.max_notes_per_keyword]:
+                        if self._stop_requested:
+                            break
+                        note_data = await self._scrape_note_detail(context, keyword, note_link)
+                        if not note_data:
+                            continue
+                        self.db_manager.save_note(note_data)
+                        total_saved += 1
+                        self.note_saved.emit(note_data)
+                        self._log(f"已保存笔记：{note_data.get('title') or note_data['note_id']}")
+                    if index < len(self.keywords) and not self._stop_requested:
+                        cooldown_ms = self._get_random_cooldown()
+                        self._log(f"关键词“{keyword}”采集完成，随机冷却 {cooldown_ms / 1000:.1f} 秒。")
+                        await page.wait_for_timeout(cooldown_ms)
+
+                self.completed.emit(
+                    {
+                        "keywords": len(self.keywords),
+                        "saved_notes": total_saved,
+                        "stopped": self._stop_requested,
+                    }
                 )
-                
-                page = await browser.new_page()
-                
-                # ✅ NEW: 注入反爬虫隐藏脚本
-                await page.add_init_script(ANTI_BOT_SCRIPT)
-                
-                # ✅ NEW: 设置随机 User-Agent
-                await page.set_extra_http_headers({
-                    'User-Agent': self._get_random_user_agent(),
-                    'Referer': 'https://www.xiaohongshu.com/',
-                })
-                
-                self.log_signal.emit(f"🌐 正在访问小红书搜索页面...")
-                await page.goto("https://www.xiaohongshu.com/search_user", wait_until="networkidle", timeout=30000)
-                
-                # ✅ NEW: 随机延迟后搜索
-                await page.wait_for_timeout(self._get_random_delay())
-                
-                await page.fill('input[placeholder*="搜索"]', self.keyword)
-                await page.wait_for_timeout(self._get_random_delay())
-                await page.press('input[placeholder*="搜索"]', "Enter")
-                
-                self.log_signal.emit(f"🔍 搜索关键词：{self.keyword}")
-                
-                # ✅ NEW: 随机延迟等待搜索结果
-                await page.wait_for_timeout(self._get_random_delay())
-                
-                # 收集笔记
-                collected_notes = await self._collect_notes(page)
-                
-                await browser.close()
-                
-        except PlaywrightError as error:
-            self.log_signal.emit(format_chinese_error(error))
-        except Exception as error:
-            self.log_signal.emit(f"⚠️ 未知错误: {error}")
-        
-        return collected_notes
+            finally:
+                await self._shutdown_context(context)
 
-    async def _collect_notes(self, page) -> list:
-        """收集笔记数据"""
-        notes = []
-        
-        # 这里添加你的笔记收集逻辑
-        # 示例：page.query_selector_all, page.evaluate 等
-        
-        self.log_signal.emit(f"✅ 采集完成！共获取 {len(notes)} 条笔记")
-        return notes
+    async def _ensure_search_ready(self, page: Page) -> None:
+        await page.goto("https://www.xiaohongshu.com/explore", wait_until="domcontentloaded")
+        await page.wait_for_timeout(self._get_random_delay())
+        locator = await self._find_search_input(page, timeout_ms=20_000)
+        if locator is not None:
+            return
+        self._log("未立即检测到搜索框，如页面要求登录，请先完成登录。")
+        await page.wait_for_timeout(self._get_random_delay())
+        locator = await self._find_search_input(page, timeout_ms=45_000)
+        if locator is None:
+            raise RuntimeError("无法找到小红书搜索框，请先点击“登录小红书”完成手动登录。")
 
+    async def _find_search_input(self, page: Page, timeout_ms: int) -> Locator | None:
+        deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+        while asyncio.get_running_loop().time() < deadline and not self._stop_requested:
+            for selector in SEARCH_INPUT_SELECTORS:
+                locator = page.locator(selector).first
+                try:
+                    await locator.wait_for(state="visible", timeout=1_200)
+                    return locator
+                except PlaywrightTimeoutError:
+                    continue
+            await page.wait_for_timeout(500)
+        return None
 
-class XHSLoginThread(QThread):
-    log_signal = Signal(str)
-    login_finished = Signal()
+    async def _search_keyword(self, page: Page, keyword: str) -> list[str]:
+        await page.goto("https://www.xiaohongshu.com/explore", wait_until="domcontentloaded")
+        await page.wait_for_timeout(self._get_random_delay())
+        search_input = await self._find_search_input(page, timeout_ms=20_000)
+        if search_input is None:
+            raise RuntimeError(f"关键词“{keyword}”搜索前无法找到输入框。")
+        await search_input.click()
+        await search_input.fill("")
+        await page.wait_for_timeout(random.randint(300, 900))
+        await search_input.fill(keyword)
+        await page.wait_for_timeout(self._get_random_delay())
+        await search_input.press("Enter")
+        await page.wait_for_load_state("domcontentloaded")
+        await page.wait_for_timeout(self._get_random_delay())
+        await self._scroll_results(page)
+        for selector in NOTE_LINK_SELECTORS:
+            with contextlib.suppress(PlaywrightTimeoutError):
+                await page.wait_for_selector(selector, timeout=8_000)
+                break
+        note_links: list[str] = await page.evaluate(
+            """
+            ([selectors, limit]) => {
+              const urls = [];
+              const seen = new Set();
+              for (const selector of selectors) {
+                for (const anchor of document.querySelectorAll(selector)) {
+                  const href = anchor.getAttribute('href') || '';
+                  if (!href) continue;
+                  const fullUrl = href.startsWith('http') ? href : new URL(href, location.origin).href;
+                  if (seen.has(fullUrl)) continue;
+                  seen.add(fullUrl);
+                  urls.push(fullUrl);
+                  if (urls.length >= limit) return urls;
+                }
+              }
+              return urls;
+            }
+            """,
+            [list(NOTE_LINK_SELECTORS), self.max_notes_per_keyword * 2],
+        )
+        self._log(f"关键词“{keyword}”提取到 {len(note_links)} 个候选笔记链接。")
+        return note_links
 
-    def __init__(self):
-        super().__init__()
+    async def _scroll_results(self, page: Page) -> None:
+        for _ in range(3):
+            if self._stop_requested:
+                return
+            await page.evaluate("window.scrollBy({ top: window.innerHeight * 0.8, behavior: 'smooth' })")
+            await page.wait_for_timeout(self._get_random_delay())
 
-    def run(self):
-        """Run the login browser."""
+    async def _scrape_note_detail(self, context: BrowserContext, keyword: str, note_url: str) -> dict | None:
+        page = await context.new_page()
         try:
-            asyncio.run(self.start_login_browser())
-            self.login_finished.emit()
-        except Exception as error:
-            self.log_signal.emit(format_chinese_error(error))
+            await page.goto(note_url, wait_until="domcontentloaded")
+            with contextlib.suppress(PlaywrightTimeoutError):
+                await page.wait_for_load_state("networkidle", timeout=15_000)
+            await page.wait_for_timeout(self._get_random_delay())
+            note = await page.evaluate(
+                """
+                () => {
+                  const pickText = (selectors) => {
+                    for (const selector of selectors) {
+                      const node = document.querySelector(selector);
+                      const text = node && node.textContent ? node.textContent.trim() : '';
+                      if (text) return text;
+                    }
+                    return '';
+                  };
+                  const pickMeta = (propertyName) => {
+                    const node = document.querySelector(`meta[property="${propertyName}"], meta[name="${propertyName}"]`);
+                    return node ? (node.getAttribute('content') || '').trim() : '';
+                  };
+                  const metricText = Array.from(document.querySelectorAll('button, span'))
+                    .map((node) => (node.textContent || '').replace(/\\s+/g, ' ').trim())
+                    .filter(Boolean);
+                  const avatar = document.querySelector('img[src*="avatar"], img[class*="avatar"], img[alt*="头像"]');
+                  return {
+                    title: pickText(['h1', '[data-e2e="note-title"]']) || pickMeta('og:title'),
+                    content: pickText(['#detail-desc', '.note-content', '[data-e2e="note-desc"]']) || pickMeta('description'),
+                    author: pickText(['[class*="author"]', '.user-name', '[data-e2e="author-name"]']),
+                    author_avatar: avatar ? (avatar.getAttribute('src') || '') : '',
+                    cover_url: pickMeta('og:image'),
+                    metrics: metricText,
+                  };
+                }
+                """
+            )
+            note_id = note_id_from_url(note_url)
+            if not note_id:
+                return None
+            local_cover_path = await self._download_cover(note.get("cover_url", ""), note_id, self._current_user_agent)
+            metrics = note.get("metrics", [])
+            return {
+                "note_id": note_id,
+                "keyword": keyword,
+                "title": note.get("title", ""),
+                "content": note.get("content", ""),
+                "author": note.get("author", ""),
+                "author_avatar": note.get("author_avatar", ""),
+                "cover_url": note.get("cover_url", ""),
+                "local_cover_path": local_cover_path,
+                "liked_count": self._metric_value(metrics, ("赞", "喜欢")),
+                "collected_count": self._metric_value(metrics, ("收藏",)),
+                "comment_count": self._metric_value(metrics, ("评论",)),
+                "share_count": self._metric_value(metrics, ("分享",)),
+                "xsec_token": xsec_token_from_url(note_url),
+                "note_url": note_url,
+                "interaction_complete": True,
+            }
+        except PlaywrightError as exc:
+            self._log(f"抓取笔记失败：{note_url} ({exc})")
+            return None
+        finally:
+            with contextlib.suppress(Exception):
+                await page.close()
 
-    async def start_login_browser(self):
-        """Start the Chromium browser for login with anti-bot features."""
+    def _metric_value(self, metric_lines: list[str], labels: tuple[str, ...]) -> int:
+        for line in metric_lines:
+            if any(label in line for label in labels):
+                return text_to_int(line)
+        return 0
+
+    async def _download_cover(self, cover_url: str, note_id: str, user_agent: str) -> str:
+        if not cover_url:
+            return ""
+        parsed = urlparse(cover_url)
+        suffix = Path(parsed.path).suffix.lower()
+        if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+            suffix = ".jpg"
+        target_path = COVER_DIR / f"{note_id}{suffix}"
+        if not user_agent:
+            self._log("未检测到当前浏览器 User-Agent，封面下载将回退到默认 UA。")
+        headers = {"User-Agent": user_agent or USER_AGENTS[0]}
         try:
-            async with async_playwright() as playwright:
-                # ✅ NEW: 使用真实浏览器数据启动 + 反爬虫隐藏
-                browser = await playwright.chromium.launch_persistent_context(
-                    user_data_dir=str(BROWSER_PROFILE_DIR),
-                    headless=False,
-                    args=['--disable-blink-features=AutomationControlled'],
-                )
-                
-                page = await browser.new_page()
-                
-                # ✅ NEW: 注入反爬虫隐藏脚本
-                await page.add_init_script(ANTI_BOT_SCRIPT)
-                
-                # ✅ NEW: 设置随机 User-Agent
-                await page.set_extra_http_headers({
-                    'User-Agent': random.choice(USER_AGENTS),
-                    'Referer': 'https://www.xiaohongshu.com/',
-                })
-                
-                self.log_signal.emit("🌐 打开小红书登录页面...")
-                await page.goto("https://www.xiaohongshu.com/", wait_until="networkidle")
-                
-                self.log_signal.emit("⏳ 请在浏览器中完成登录。登录完成后按回车或关闭浏览器窗口。")
-                
-                # 等待用户手动登录
-                while not page.is_closed():
-                    await asyncio.sleep(1)
-                
-                self.log_signal.emit("✅ 登录成功！浏览器数据已保存。")
-                
-        except Exception as error:
-            self.log_signal.emit(format_chinese_error(error))
+            async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
+                response = await client.get(cover_url, headers=headers)
+                response.raise_for_status()
+                target_path.write_bytes(response.content)
+            return str(target_path)
+        except (httpx.HTTPError, OSError) as exc:
+            self._log(f"封面下载失败：{note_id} ({exc})")
+            return ""
