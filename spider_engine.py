@@ -19,9 +19,6 @@ from PySide6.QtCore import QThread, Signal
 from db_manager import BROWSER_PROFILE_DIR, COVER_DIR, DBManager, SESSION_PATH, prepare_app_directories
 
 
-prepare_app_directories()
-
-
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
@@ -33,43 +30,45 @@ USER_AGENTS = [
 ]
 
 ANTI_BOT_SCRIPT = """
-Object.defineProperty(navigator, 'webdriver', {
-  get: () => undefined,
-});
+(() => {
+  Object.defineProperty(navigator, 'webdriver', {
+    get: () => undefined,
+  });
 
-Object.defineProperty(navigator, 'plugins', {
-  get: () => [
-    { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
-    { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
-    { name: 'Native Client', filename: 'internal-nacl-plugin' },
-  ],
-});
+  Object.defineProperty(navigator, 'plugins', {
+    get: () => [
+      { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
+      { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
+      { name: 'Native Client', filename: 'internal-nacl-plugin' },
+    ],
+  });
 
-Object.defineProperty(navigator, 'languages', {
-  get: () => ['zh-CN', 'zh', 'en-US', 'en'],
-});
+  Object.defineProperty(navigator, 'languages', {
+    get: () => ['zh-CN', 'zh', 'en-US', 'en'],
+  });
 
-window.chrome = window.chrome || {
-  runtime: {},
-  app: {
-    isInstalled: false,
-    InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-    RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-  },
-};
+  window.chrome = window.chrome || {
+    runtime: {},
+    app: {
+      isInstalled: false,
+      InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+      RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+    },
+  };
 
-const originalQuery = window.navigator.permissions && window.navigator.permissions.query;
-if (originalQuery) {
-  window.navigator.permissions.query = (parameters) => (
-    parameters && parameters.name === 'notifications'
-      ? Promise.resolve({ state: Notification.permission })
-      : originalQuery(parameters)
-  );
-}
+  const originalQuery = window.navigator.permissions && window.navigator.permissions.query;
+  if (originalQuery) {
+    window.navigator.permissions.query = (parameters) => (
+      parameters && parameters.name === 'notifications'
+        ? Promise.resolve({ state: Notification.permission })
+        : originalQuery(parameters)
+    );
+  }
 
-Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
-Object.defineProperty(navigator, 'platform', { get: () => '__PLATFORM__' });
-Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+  Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+  Object.defineProperty(navigator, 'platform', { get: () => '__PLATFORM__' });
+  Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+})();
 """
 
 SEARCH_INPUT_SELECTORS = (
@@ -125,6 +124,7 @@ class BaseBrowserThread(QThread):
 
     def __init__(self) -> None:
         super().__init__()
+        prepare_app_directories()
         self._stop_requested = False
         self._current_user_agent = ""
         self._anti_bot_script = ""
